@@ -213,10 +213,13 @@ fn readable(connection: &mut Connection, handler: &mut Handler, epoll: &Epoll, t
     match http::try_parse(&connection.read_buffer) {
         ParseStatus::NeedMoreHeaders => true,
         ParseStatus::NeedMoreBody => {
-            // Early 413: the declared length already exceeds the limit.
+            // Bodies moderately over the limit are read and discarded so the
+            // client cleanly receives its 413 (sent by the handler); only
+            // absurdly large declared bodies are cut off right away.
+            const EARLY_CUTOFF: usize = 64 * 1024 * 1024;
             if let Some(declared) = http::declared_body_size(&connection.read_buffer) {
                 let limit = handler.body_limit(&connection.read_buffer, connection.listener);
-                if declared > limit {
+                if declared > limit && declared > EARLY_CUTOFF {
                     respond(
                         connection,
                         handler.error_response(413, connection.listener, &connection.read_buffer),
