@@ -13,8 +13,8 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
-import urllib.request
 
 HOST = "127.0.0.1"
 PORT = 8080
@@ -46,16 +46,30 @@ def request(method, path, body=None, headers=None, port=PORT, host_header=None):
     return response, data
 
 
-def main():
-    binary = sys.argv[1] if len(sys.argv) > 1 else "target/release/localhost"
+def start(binary, config):
     server = subprocess.Popen(
-        [binary, "config/default.conf"],
+        [binary, config],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     time.sleep(0.6)
+    return server
+
+
+def main():
+    binary = sys.argv[1] if len(sys.argv) > 1 else "target/release/localhost"
+
+    server = start(binary, "config/default.conf")
     try:
         run_all()
+    finally:
+        server.terminate()
+        server.wait()
+
+    # The configuration-error checks need their own server instance.
+    server = start(binary, "config/broken.conf")
+    try:
+        run_config_error_checks()
     finally:
         server.terminate()
         server.wait()
@@ -72,11 +86,20 @@ def run_all():
     response, data = request("GET", "/")
     check("GET / serves the index file", response.status == 200 and b"localhost" in data)
     check("content-type is html", "text/html" in response.getheader("Content-Type", ""))
+    check("responses carry a Date header", bool(response.getheader("Date")))
+    check("responses carry a Server header", bool(response.getheader("Server")))
     response, data = request("GET", "/style.css")
     check("GET css with the right mime", response.status == 200
           and response.getheader("Content-Type") == "text/css")
     response, data = request("GET", "/", port=PORT2)
     check("second port serves the same site", response.status == 200 and b"localhost" in data)
+
+    print("[HEAD]")
+    response, data = request("HEAD", "/about.html")
+    check("HEAD answers 200", response.status == 200)
+    check("HEAD sends no body", data == b"")
+    check("HEAD still announces the length",
+          int(response.getheader("Content-Length", "0")) > 0)
 
     print("[error handling]")
     response, data = request("GET", "/definitely-not-here")
@@ -84,15 +107,29 @@ def run_all():
     check("custom 404 page is used", b"wrong turn" in data)
     response, data = request("GET", "/%2e%2e/secret")
     check("403 for path traversal", response.status == 403)
+    check("custom 403 page is used", b"not allowed to look" in data)
     response, data = request("PUT", "/uploads/x")
     check("405 for a method not allowed", response.status == 405)
     check("405 carries an Allow header", "GET" in (response.getheader("Allow") or ""))
+    check("custom 405 page is used", b"does not accept that method" in data)
     response, data = request("POST", "/", body=b"x" * (1048576 + 1),
                              headers={"Content-Type": "text/plain"})
     check("413 for a body over the limit", response.status == 413)
+    check("custom 413 page is used", b"client_max_body_size" in data)
     response, data = request("POST", "/", body=b"small body",
                              headers={"Content-Type": "text/plain"})
     check("POST under the limit is accepted", response.status == 200)
+
+    print("[per-server body limits]")
+    response, data = request("POST", "/", body=b"tiny", host_header="test.com",
+                             headers={"Content-Type": "text/plain"})
+    check("vhost accepts a body under its own 1 KiB limit", response.status == 200)
+    response, data = request("POST", "/", body=b"y" * 2000, host_header="test.com",
+                             headers={"Content-Type": "text/plain"})
+    check("vhost rejects a body over its own 1 KiB limit", response.status == 413)
+    response, data = request("POST", "/", body=b"y" * 2000,
+                             headers={"Content-Type": "text/plain"})
+    check("the same body is fine on the default server", response.status == 200)
 
     print("[bad requests never kill the server]")
     raw = socket.create_connection((HOST, PORT), timeout=5)
@@ -100,6 +137,12 @@ def run_all():
     answer = raw.recv(4096)
     raw.close()
     check("malformed request answers 400", b"400" in answer.split(b"\r\n")[0])
+    check("custom 400 page is used", b"not valid HTTP" in answer)
+    raw = socket.create_connection((HOST, PORT), timeout=5)
+    raw.sendall(b"GET / HTTP/9.9\r\nHost: localhost\r\n\r\n")
+    answer = raw.recv(4096)
+    raw.close()
+    check("unsupported version answers 400", b"400" in answer.split(b"\r\n")[0])
     response, _ = request("GET", "/")
     check("server still alive afterwards", response.status == 200)
 
@@ -137,6 +180,8 @@ def run_all():
     check("deleted file is now 404", response.status == 404)
     response, data = request("DELETE", "/uploads/blob.bin")
     check("DELETE on a missing file is 404", response.status == 404)
+    response, data = request("DELETE", "/files/readme.txt")
+    check("DELETE is refused where the route forbids it", response.status == 405)
 
     print("[cookies and sessions]")
     response, data = request("GET", "/session")
@@ -145,8 +190,12 @@ def run_all():
     sid = cookie.split(";")[0]
     response, data = request("GET", "/session", headers={"Cookie": sid})
     check("session counts visits", b"<b>2</b>" in data)
+    check("a known cookie is not reissued", response.getheader("Set-Cookie") is None)
     response, data = request("GET", "/session", headers={"Cookie": sid})
     check("session persists across requests", b"<b>3</b>" in data)
+    response, data = request("GET", "/session", headers={"Cookie": "SID=garbage"})
+    check("a junk cookie is replaced",
+          (response.getheader("Set-Cookie") or "").startswith("SID="))
 
     print("[cgi]")
     response, data = request("GET", "/cgi/hello.py?name=auditor")
@@ -169,6 +218,8 @@ def run_all():
     response, data = request("GET", "/cgi/time.py")
     check("second cgi script works, cwd is the script dir",
           response.status == 200 and b"cgi" in data)
+    response, data = request("GET", "/cgi/nope.py")
+    check("a missing cgi script is a 404", response.status == 404)
 
     print("[virtual hosts]")
     response, data = request("GET", "/", host_header="test.com")
@@ -176,7 +227,7 @@ def run_all():
     response, data = request("GET", "/", host_header="unknown.example")
     check("unknown Host falls back to the default server", b"localhost" in data)
 
-    print("[keep-alive]")
+    print("[keep-alive and pipelining]")
     raw = socket.create_connection((HOST, PORT), timeout=5)
     raw.sendall(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
     first = read_response(raw)
@@ -185,28 +236,82 @@ def run_all():
     raw.close()
     check("two requests on one connection", b"200" in first[:16] and b"200" in second[:16])
 
+    raw = socket.create_connection((HOST, PORT), timeout=5)
+    raw.sendall(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                b"GET /style.css HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    first = read_response(raw)
+    second = read_response(raw)
+    raw.close()
+    check("two pipelined requests are both answered",
+          b"200" in first[:16] and b"200" in second[:16])
+
+    raw = socket.create_connection((HOST, PORT), timeout=5)
+    raw.sendall(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    read_response(raw)
+    check("Connection: close closes the socket", raw.recv(4096) == b"")
+    raw.close()
+
     print("[availability under load]")
-    ok = 0
-    total = 300
-    start = time.time()
-    for _ in range(total):
+    ok, total, elapsed = concurrent_load(connections=32, per_connection=25)
+    rate = ok / total * 100
+    check(f"availability {rate:.1f}% over {total} requests on {32} concurrent "
+          f"connections ({total / elapsed:.0f} req/s)", rate >= 99.5)
+    response, _ = request("GET", "/")
+    check("server is still healthy after the load", response.status == 200)
+
+
+def run_config_error_checks():
+    print("[configuration errors]")
+    response, data = request("GET", "/", port=9091)
+    check("the valid server in a broken config still serves",
+          response.status == 200 and b"localhost" in data)
+    for port, why in ((9090, "duplicate port inside one server"),
+                      (9092, "route without a root")):
         try:
-            response, _ = request("GET", "/about.html")
-            if response.status == 200:
-                ok += 1
+            socket.create_connection((HOST, port), timeout=1).close()
+            listening = True
+        except OSError:
+            listening = False
+        check(f"port {port} was rejected ({why})", not listening)
+
+
+def concurrent_load(connections, per_connection):
+    """Hammer the server from several sockets at once, keep-alive style."""
+    results = []
+    lock = threading.Lock()
+
+    def worker():
+        ok = 0
+        try:
+            sock = socket.create_connection((HOST, PORT), timeout=5)
+            for _ in range(per_connection):
+                sock.sendall(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                if b"200" in read_response(sock)[:16]:
+                    ok += 1
+            sock.close()
         except OSError:
             pass
-    elapsed = time.time() - start
-    rate = ok / total * 100
-    check(f"availability {rate:.1f}% over {total} requests "
-          f"({total / elapsed:.0f} req/s)", rate >= 99.5)
+        with lock:
+            results.append(ok)
+
+    threads = [threading.Thread(target=worker) for _ in range(connections)]
+    start_time = time.time()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    elapsed = max(time.time() - start_time, 1e-6)
+    return sum(results), connections * per_connection, elapsed
 
 
 def read_response(sock):
     """Read exactly one keep-alive response (headers + content-length body)."""
     data = b""
     while b"\r\n\r\n" not in data:
-        data += sock.recv(4096)
+        chunk = sock.recv(4096)
+        if not chunk:
+            return data
+        data += chunk
     head, rest = data.split(b"\r\n\r\n", 1)
     length = 0
     for line in head.split(b"\r\n"):
