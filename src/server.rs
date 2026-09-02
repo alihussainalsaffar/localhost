@@ -44,6 +44,8 @@ struct Connection {
     last_active: Instant,
     /// A request line has been partially received.
     request_pending: bool,
+    /// A 408 has already been queued; the next sweep closes the socket.
+    timed_out: bool,
 }
 
 pub fn run(servers: Vec<ServerConfig>) -> io::Result<()> {
@@ -117,6 +119,15 @@ pub fn run(servers: Vec<ServerConfig>) -> io::Result<()> {
             }
             if !drop_connection && flags & libc::EPOLLOUT as u32 != 0 {
                 drop_connection = !writable(connection, &epoll, token);
+                // The client may have pipelined a second request inside the
+                // same segment. It is already in the buffer, so answer it now
+                // rather than waiting for a read event that will never come.
+                if !drop_connection
+                    && matches!(connection.phase, Phase::Reading)
+                    && !connection.read_buffer.is_empty()
+                {
+                    drop_connection = !process_buffer(connection, &mut handler, &epoll, token);
+                }
             }
 
             if drop_connection {
@@ -133,13 +144,22 @@ pub fn run(servers: Vec<ServerConfig>) -> io::Result<()> {
             .map(|(&token, _)| token)
             .collect();
         for token in expired {
-            if let Some(mut connection) = connections.remove(&token) {
-                if connection.request_pending {
-                    // Best effort: the client was too slow, tell it.
-                    let bytes = Response::html(408, "<h1>408 Request Timeout</h1>".into())
-                        .serialize(false);
-                    let _ = connection.stream.write(&bytes);
-                }
+            let Some(connection) = connections.get_mut(&token) else {
+                continue;
+            };
+            // A client that started a request but never finished it is told
+            // so. The 408 is queued and sent by the normal EPOLLOUT path --
+            // writes never bypass epoll -- and `timed_out` makes sure the
+            // socket is closed on the next sweep even if the client never
+            // reads the answer.
+            if connection.request_pending && !connection.timed_out {
+                connection.timed_out = true;
+                let response =
+                    handler.error_response(408, connection.listener, &connection.read_buffer);
+                respond(connection, response, false, &epoll, token);
+                continue;
+            }
+            if let Some(connection) = connections.remove(&token) {
                 epoll.delete(connection.stream.as_raw_fd());
             }
         }
@@ -179,6 +199,7 @@ fn accept_all(
                         keep_alive: true,
                         last_active: Instant::now(),
                         request_pending: false,
+                        timed_out: false,
                     },
                 );
             }
@@ -188,7 +209,8 @@ fn accept_all(
     }
 }
 
-/// Handle EPOLLIN. Returns false when the connection must be dropped.
+/// Handle EPOLLIN: exactly one `read` per readiness event, then hand the
+/// buffer to the parser. Returns false when the connection must be dropped.
 fn readable(connection: &mut Connection, handler: &mut Handler, epoll: &Epoll, token: u64) -> bool {
     if !matches!(connection.phase, Phase::Reading) {
         return true; // ignore reads while writing a response
@@ -203,6 +225,20 @@ fn readable(connection: &mut Connection, handler: &mut Handler, epoll: &Epoll, t
         Err(_) => return false,
     };
     connection.read_buffer.extend_from_slice(&chunk[..received]);
+    process_buffer(connection, handler, epoll, token)
+}
+
+/// Parse and answer whatever is already in the read buffer. This performs no
+/// I/O at all, so it can safely run outside a readiness event.
+fn process_buffer(
+    connection: &mut Connection,
+    handler: &mut Handler,
+    epoll: &Epoll,
+    token: u64,
+) -> bool {
+    if !matches!(connection.phase, Phase::Reading) {
+        return true;
+    }
     connection.request_pending = !connection.read_buffer.is_empty();
 
     if connection.read_buffer.len() > HARD_BODY_CAP {

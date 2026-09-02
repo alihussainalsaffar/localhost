@@ -59,7 +59,10 @@ impl RouteConfig {
     }
 
     pub fn allows(&self, method: &str) -> bool {
-        self.methods.iter().any(|m| m == method)
+        // HEAD is served wherever GET is, exactly like nginx: the answer is
+        // the GET answer with the body left out.
+        let effective = if method == "HEAD" { "GET" } else { method };
+        self.methods.iter().any(|m| m == method || m == effective)
     }
 }
 
@@ -128,7 +131,7 @@ pub fn parse(source: &str) -> (Vec<ServerConfig>, Vec<ConfigError>) {
             continue;
         }
         match parse_server(&tokens, &mut cursor) {
-            Ok(server) => match validate(&server) {
+            Ok(server) => match validate(&server).and_then(|()| no_conflict(&servers, &server)) {
                 Ok(()) => servers.push(server),
                 Err(error) => errors.push(error),
             },
@@ -332,6 +335,39 @@ fn validate(server: &ServerConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Two servers may share a `host:port` only when a `server_name` tells them
+/// apart. Repeating an address with the same name (or with no name on both
+/// sides) is a configuration error: the second block could never be reached,
+/// so it is reported and skipped instead of silently ignored.
+fn no_conflict(accepted: &[ServerConfig], candidate: &ServerConfig) -> Result<(), ConfigError> {
+    for existing in accepted {
+        if !existing.host.eq_ignore_ascii_case(&candidate.host) {
+            continue;
+        }
+        let Some(port) = candidate
+            .ports
+            .iter()
+            .find(|port| existing.ports.contains(port))
+        else {
+            continue;
+        };
+        let same_name = match (&existing.server_name, &candidate.server_name) {
+            (None, None) => true,
+            (Some(existing_name), Some(new_name)) => existing_name.eq_ignore_ascii_case(new_name),
+            _ => false,
+        };
+        if same_name {
+            let name = candidate.server_name.as_deref().unwrap_or("<default>");
+            return Err(ConfigError(format!(
+                "{}:{port} is already taken by server_name '{name}'; a host:port \
+                 may only be repeated with a different server_name",
+                candidate.host
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,6 +428,34 @@ mod tests {
         let (servers, errors) = parse(source);
         assert!(servers.is_empty());
         assert!(errors[0].0.contains("root or a redirect"));
+    }
+
+    #[test]
+    fn the_same_port_twice_across_servers_is_an_error() {
+        let source = "
+            server { port 8080 route / { root a } }
+            server { port 8080 route / { root b } }";
+        let (servers, errors) = parse(source);
+        assert_eq!(servers.len(), 1, "only the first server may survive");
+        assert!(errors[0].0.contains("already taken"), "{errors:?}");
+    }
+
+    #[test]
+    fn the_same_port_with_different_server_names_is_allowed() {
+        let source = "
+            server { port 8080 server_name a.com route / { root a } }
+            server { port 8080 server_name b.com route / { root b } }";
+        let (servers, errors) = parse(source);
+        assert_eq!(servers.len(), 2, "virtual hosts may share a port");
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn head_is_allowed_wherever_get_is() {
+        let (servers, _) = parse("server { port 1 route / { root a methods GET } }");
+        let route = &servers[0].routes[0];
+        assert!(route.allows("HEAD"));
+        assert!(!route.allows("DELETE"));
     }
 
     #[test]

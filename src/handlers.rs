@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::cgi;
 use crate::config::{RouteConfig, ServerConfig};
@@ -13,9 +14,18 @@ pub struct Handler {
     servers: Vec<ServerConfig>,
     /// listener index -> indices into `servers` (first one is the default).
     groups: Vec<Vec<usize>>,
-    /// session id -> number of visits to /session.
-    sessions: HashMap<String, u64>,
+    /// session id -> (visits to /session, last time it was seen).
+    ///
+    /// Only sessions that actually carry server-side state land here, and the
+    /// store is swept and capped, so a stress test of a million anonymous
+    /// requests cannot make it grow.
+    sessions: HashMap<String, (u64, Instant)>,
 }
+
+/// A session is forgotten after this much inactivity.
+const SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+/// Hard ceiling on the session store; the least recently seen entry is evicted.
+const MAX_SESSIONS: usize = 4096;
 
 impl Handler {
     pub fn new(servers: Vec<ServerConfig>, groups: Vec<Vec<usize>>) -> Self {
@@ -81,7 +91,7 @@ impl Handler {
         };
 
         // Sessions: make sure every client carries a session cookie.
-        let (session_id, is_new_session) = self.ensure_session(request);
+        let (session_id, is_new_session) = ensure_session(request);
 
         let mut response = self.dispatch(request, server_index, &session_id);
         if is_new_session {
@@ -90,18 +100,36 @@ impl Handler {
                 &format!("SID={session_id}; Path=/; HttpOnly"),
             );
         }
+        // A HEAD answer is the GET answer minus the body.
+        if request.method == "HEAD" {
+            response.suppress_body = true;
+        }
         response
     }
 
-    fn ensure_session(&mut self, request: &Request) -> (String, bool) {
-        if let Some(sid) = request.cookies().get("SID") {
-            if self.sessions.contains_key(sid) {
-                return (sid.clone(), false);
+    /// Count one visit for `session_id`, expiring stale sessions and keeping
+    /// the store bounded on the way.
+    fn touch_session(&mut self, session_id: &str) -> u64 {
+        let now = Instant::now();
+        self.sessions
+            .retain(|_, (_, seen)| now.duration_since(*seen) < SESSION_TTL);
+        if self.sessions.len() >= MAX_SESSIONS && !self.sessions.contains_key(session_id) {
+            let oldest = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(id, _)| id.clone());
+            if let Some(id) = oldest {
+                self.sessions.remove(&id);
             }
         }
-        let sid = new_session_id();
-        self.sessions.insert(sid.clone(), 0);
-        (sid, true)
+        let entry = self
+            .sessions
+            .entry(session_id.to_string())
+            .or_insert((0, now));
+        entry.0 += 1;
+        entry.1 = now;
+        entry.0
     }
 
     fn dispatch(&mut self, request: &Request, server_index: usize, session_id: &str) -> Response {
@@ -113,11 +141,7 @@ impl Handler {
 
         // Built-in session demo page.
         if request.path == "/session" {
-            let visits = self.sessions.entry(session_id.to_string()).or_insert(0);
-            *visits += 1;
-            let count = *visits;
-            let server = &self.servers[server_index];
-            let _ = server;
+            let count = self.touch_session(session_id);
             return Response::html(
                 200,
                 format!(
@@ -423,6 +447,18 @@ fn mime_type(path: &Path) -> &'static str {
     }
 }
 
+/// Reuse the client's `SID` cookie when it looks like one of ours, otherwise
+/// mint a fresh id. Nothing is written to the session store here: anonymous
+/// traffic must not cost the server any memory.
+fn ensure_session(request: &Request) -> (String, bool) {
+    if let Some(sid) = request.cookies().get("SID") {
+        if sid.len() == 32 && sid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return (sid.clone(), false);
+        }
+    }
+    (new_session_id(), true)
+}
+
 fn new_session_id() -> String {
     // 16 random bytes from /dev/urandom are plenty for a session cookie.
     use std::io::Read;
@@ -567,6 +603,37 @@ mod tests {
         assert_eq!(saved, vec!["hello.txt"]);
         assert_eq!(fs::read(dir.join("hello.txt")).unwrap(), b"hello world");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_valid_cookie_is_reused_and_a_junk_one_replaced() {
+        let with_cookie = |cookie: &str| crate::http::Request {
+            method: "GET".into(),
+            path: "/".into(),
+            query: String::new(),
+            version: "HTTP/1.1".into(),
+            headers: HashMap::from([("cookie".to_string(), cookie.to_string())]),
+            body: Vec::new(),
+        };
+        let good = "0123456789abcdef0123456789abcdef";
+        let (id, is_new) = ensure_session(&with_cookie(&format!("SID={good}")));
+        assert_eq!(id, good);
+        assert!(!is_new, "a well-formed session cookie must be kept");
+        let (id, is_new) = ensure_session(&with_cookie("SID=not-a-session"));
+        assert!(is_new && id.len() == 32, "junk cookies are replaced");
+    }
+
+    #[test]
+    fn the_session_store_stays_bounded() {
+        let mut handler = Handler::new(Vec::new(), Vec::new());
+        for index in 0..MAX_SESSIONS + 100 {
+            handler.touch_session(&format!("{index:032x}"));
+        }
+        assert!(
+            handler.sessions.len() <= MAX_SESSIONS,
+            "store grew to {}",
+            handler.sessions.len()
+        );
     }
 
     #[test]

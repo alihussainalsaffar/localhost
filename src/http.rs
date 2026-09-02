@@ -283,6 +283,8 @@ pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// `HEAD` answers announce a `Content-Length` but send no body.
+    pub suppress_body: bool,
 }
 
 impl Response {
@@ -291,6 +293,7 @@ impl Response {
             status,
             headers: Vec::new(),
             body: Vec::new(),
+            suppress_body: false,
         }
     }
 
@@ -315,6 +318,7 @@ impl Response {
             format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status)).as_bytes(),
         );
         out.extend_from_slice(format!("Content-Length: {}\r\n", self.body.len()).as_bytes());
+        out.extend_from_slice(format!("Date: {}\r\n", http_date()).as_bytes());
         out.extend_from_slice(b"Server: localhost-rs\r\n");
         out.extend_from_slice(if keep_alive {
             b"Connection: keep-alive\r\n" as &[u8]
@@ -325,9 +329,52 @@ impl Response {
             out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
         out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(&self.body);
+        if !self.suppress_body {
+            out.extend_from_slice(&self.body);
+        }
         out
     }
+}
+
+/// Current time as an RFC 9110 IMF-fixdate, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`.
+/// Computed by hand so the project keeps its "std + libc only" promise.
+pub fn http_date() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    format_http_date(seconds)
+}
+
+fn format_http_date(unix_seconds: u64) -> String {
+    const DAY: u64 = 86_400;
+    let days = (unix_seconds / DAY) as i64;
+    let time_of_day = unix_seconds % DAY;
+    let (hour, minute, second) = (time_of_day / 3600, (time_of_day / 60) % 60, time_of_day % 60);
+
+    // 1970-01-01 was a Thursday (index 4 in a Sunday-first week).
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let weekday = WEEKDAYS[(days + 4).rem_euclid(7) as usize];
+
+    // Howard Hinnant's civil-from-days algorithm.
+    let shifted_days = days + 719_468;
+    let era = if shifted_days >= 0 { shifted_days } else { shifted_days - 146_096 } / 146_097;
+    let day_of_era = shifted_days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{weekday}, {day:02} {month_name} {year} {hour:02}:{minute:02}:{second:02} GMT",
+        month_name = MONTHS[(month - 1) as usize]
+    )
 }
 
 pub fn reason(status: u16) -> &'static str {
@@ -436,6 +483,23 @@ mod tests {
     }
 
     #[test]
+    fn formats_http_dates_like_rfc_9110() {
+        // Reference points cross-checked with `date -u -d @<seconds>`.
+        assert_eq!(format_http_date(784_111_777), "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(format_http_date(1_709_164_800), "Thu, 29 Feb 2024 00:00:00 GMT");
+    }
+
+    #[test]
+    fn head_answers_announce_a_length_but_send_no_body() {
+        let mut response = Response::html(200, "<h1>hey</h1>".into());
+        response.suppress_body = true;
+        let text = String::from_utf8(response.serialize(true)).unwrap();
+        assert!(text.contains("Content-Length: 12\r\n"));
+        assert!(text.ends_with("\r\n\r\n"), "no body may follow the headers");
+    }
+
+    #[test]
     fn serializes_a_response() {
         let mut response = Response::html(200, "<h1>hey</h1>".into());
         response.set_header("Set-Cookie", "SID=1");
@@ -445,6 +509,7 @@ mod tests {
         assert!(text.contains("Content-Length: 12\r\n"));
         assert!(text.contains("Connection: keep-alive\r\n"));
         assert!(text.contains("Set-Cookie: SID=1\r\n"));
+        assert!(text.contains("Date: "));
         assert!(text.ends_with("<h1>hey</h1>"));
     }
 }
