@@ -1,1 +1,6 @@
 /target
+
+# Personal study notes: the line-by-line walk-through of the whole codebase,
+# written to prepare for the audit. Kept local on purpose, not part of the
+# deliverable.
+CODE_EXPLAINED.md

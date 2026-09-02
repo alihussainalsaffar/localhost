@@ -26,8 +26,8 @@ cargo build --release
 
 It binds a TCP socket, accepts connections, reads a request (a request line,
 headers, an optional body), decides what to answer, and writes back a status
-line, headers and a body. See [CODE_EXPLAINED.md](CODE_EXPLAINED.md) for the
-walk-through, and [src/http.rs](src/http.rs) for the parser and serializer.
+line, headers and a body. [src/http.rs](src/http.rs) holds the parser and the
+serializer; [src/server.rs](src/server.rs) holds the loop that drives them.
 
 ### Which function was used for I/O Multiplexing and how does it works?
 
