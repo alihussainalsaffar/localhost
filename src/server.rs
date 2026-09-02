@@ -152,7 +152,14 @@ pub fn run(servers: Vec<ServerConfig>) -> io::Result<()> {
             // writes never bypass epoll -- and `timed_out` makes sure the
             // socket is closed on the next sweep even if the client never
             // reads the answer.
-            if connection.request_pending && !connection.timed_out {
+            //
+            // Only while still reading: a connection that is already sending a
+            // response (a 400 to a client that then stopped reading, say) must
+            // not have that half-sent answer overwritten by a 408.
+            if matches!(connection.phase, Phase::Reading)
+                && connection.request_pending
+                && !connection.timed_out
+            {
                 connection.timed_out = true;
                 let response =
                     handler.error_response(408, connection.listener, &connection.read_buffer);
