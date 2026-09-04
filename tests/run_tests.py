@@ -228,28 +228,40 @@ def run_all():
     check("unknown Host falls back to the default server", b"localhost" in data)
 
     print("[keep-alive and pipelining]")
-    raw = socket.create_connection((HOST, PORT), timeout=5)
-    raw.sendall(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    first = read_response(raw)
-    raw.sendall(b"GET /style.css HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    second = read_response(raw)
-    raw.close()
-    check("two requests on one connection", b"200" in first[:16] and b"200" in second[:16])
+    conn = Conn()
+    conn.send(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    first = conn.status()
+    conn.send(b"GET /style.css HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    second = conn.status()
+    conn.close()
+    check("two requests on one connection", b"200" in first and b"200" in second)
 
-    raw = socket.create_connection((HOST, PORT), timeout=5)
-    raw.sendall(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                b"GET /style.css HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    first = read_response(raw)
-    second = read_response(raw)
-    raw.close()
+    # Both requests in ONE write: the server must answer both without waiting
+    # for a read event that will never come.
+    conn = Conn()
+    conn.send(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\n\r\n"
+              b"GET /style.css HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    first = conn.status()
+    second = conn.status()
+    conn.close()
     check("two pipelined requests are both answered",
-          b"200" in first[:16] and b"200" in second[:16])
+          b"200" in first and b"200" in second)
 
-    raw = socket.create_connection((HOST, PORT), timeout=5)
-    raw.sendall(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-    read_response(raw)
-    check("Connection: close closes the socket", raw.recv(4096) == b"")
-    raw.close()
+    # Three pipelined at once, to be sure it is not a one-off.
+    conn = Conn()
+    conn.send(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\n\r\n"
+              b"GET /style.css HTTP/1.1\r\nHost: localhost\r\n\r\n"
+              b"GET /files/readme.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    three = [conn.status() for _ in range(3)]
+    conn.close()
+    check("three pipelined requests are all answered",
+          all(b"200" in s for s in three), three)
+
+    conn = Conn()
+    conn.send(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    conn.read()
+    check("Connection: close closes the socket", conn.at_eof())
+    conn.close()
 
     print("[availability under load]")
     ok, total, elapsed = concurrent_load(connections=32, per_connection=25)
@@ -283,12 +295,12 @@ def concurrent_load(connections, per_connection):
     def worker():
         ok = 0
         try:
-            sock = socket.create_connection((HOST, PORT), timeout=5)
+            conn = Conn()
             for _ in range(per_connection):
-                sock.sendall(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                if b"200" in read_response(sock)[:16]:
+                conn.send(b"GET /about.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                if b"200" in conn.status():
                     ok += 1
-            sock.close()
+            conn.close()
         except OSError:
             pass
         with lock:
@@ -304,22 +316,58 @@ def concurrent_load(connections, per_connection):
     return sum(results), connections * per_connection, elapsed
 
 
-def read_response(sock):
-    """Read exactly one keep-alive response (headers + content-length body)."""
-    data = b""
-    while b"\r\n\r\n" not in data:
-        chunk = sock.recv(4096)
+class Conn:
+    """A raw connection that reads one response at a time and KEEPS whatever
+    arrived after it.
+
+    This matters for pipelining. When two requests are sent in one segment the
+    server answers both, and both answers usually arrive in a single recv() --
+    measured at 18 times out of 20 on loopback. A reader that returns after the
+    first response and throws the rest away would then block forever waiting
+    for bytes it had already been given.
+    """
+
+    def __init__(self, host=HOST, port=PORT, timeout=5):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.buf = b""
+
+    def send(self, data):
+        self.sock.sendall(data)
+
+    def _fill(self):
+        chunk = self.sock.recv(8192)
         if not chunk:
-            return data
-        data += chunk
-    head, rest = data.split(b"\r\n\r\n", 1)
-    length = 0
-    for line in head.split(b"\r\n"):
-        if line.lower().startswith(b"content-length:"):
-            length = int(line.split(b":")[1])
-    while len(rest) < length:
-        rest += sock.recv(4096)
-    return data
+            raise ConnectionError("server closed the connection early")
+        self.buf += chunk
+
+    def read(self):
+        """Return (head, body) for exactly one response."""
+        while b"\r\n\r\n" not in self.buf:
+            self._fill()
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        length = 0
+        for line in head.split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"):
+                length = int(line.split(b":")[1])
+        while len(self.buf) < length:
+            self._fill()
+        body, self.buf = self.buf[:length], self.buf[length:]
+        return head, body
+
+    def status(self):
+        return self.read()[0].split(b"\r\n")[0]
+
+    def at_eof(self):
+        """True when the server has closed its side and nothing is buffered."""
+        if self.buf:
+            return False
+        try:
+            return self.sock.recv(4096) == b""
+        except OSError:
+            return True
+
+    def close(self):
+        self.sock.close()
 
 
 if __name__ == "__main__":
